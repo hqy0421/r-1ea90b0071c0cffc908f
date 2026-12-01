@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 type Store struct {
 	db        *sql.DB
@@ -132,6 +132,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.migrateV2ToV3(ctx); err != nil {
 			return err
 		}
+		version = 3
+	}
+	if version == 3 {
+		if err := s.migrateV3ToV4(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -216,6 +222,7 @@ var currentSchemaStatements = []string{
 		record_id TEXT NOT NULL,
 		record_json TEXT NOT NULL,
 		digest TEXT NOT NULL,
+		snapshot_id TEXT NOT NULL DEFAULT '',
 		queued_at TEXT NOT NULL,
 		acked_at TEXT,
 		attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -225,12 +232,23 @@ var currentSchemaStatements = []string{
 		CHECK(sequence > 0)
 	)`,
 	`CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(peer_id, acked_at, sequence)`,
+	`CREATE TABLE IF NOT EXISTS peer_bootstraps (
+		peer_id TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
+		snapshot_id TEXT NOT NULL,
+		first_sequence INTEGER NOT NULL,
+		last_sequence INTEGER NOT NULL,
+		record_count INTEGER NOT NULL,
+		created_at TEXT NOT NULL,
+		completed_at TEXT,
+		CHECK(first_sequence > 0)
+	)`,
 	`CREATE TABLE IF NOT EXISTS inbox (
 		source_cluster TEXT NOT NULL,
 		sequence INTEGER NOT NULL,
 		record_id TEXT NOT NULL,
 		record_json TEXT NOT NULL,
 		digest TEXT NOT NULL,
+		snapshot_id TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL,
 		received_at TEXT NOT NULL,
 		applied_at TEXT,
@@ -241,6 +259,20 @@ var currentSchemaStatements = []string{
 		CHECK(status IN ('received','applied','rejected'))
 	)`,
 	`CREATE INDEX IF NOT EXISTS inbox_status_idx ON inbox(status, source_cluster, sequence)`,
+	`CREATE TABLE IF NOT EXISTS inbox_snapshots (
+		source_cluster TEXT NOT NULL,
+		snapshot_id TEXT NOT NULL,
+		first_sequence INTEGER NOT NULL,
+		last_sequence INTEGER NOT NULL,
+		record_count INTEGER NOT NULL,
+		status TEXT NOT NULL,
+		received_at TEXT NOT NULL,
+		completed_at TEXT,
+		PRIMARY KEY(source_cluster, snapshot_id),
+		CHECK(first_sequence > 0),
+		CHECK(last_sequence >= first_sequence - 1),
+		CHECK(status IN ('pending','complete'))
+	)`,
 	`CREATE TABLE IF NOT EXISTS remote_exports (
 		source_cluster TEXT NOT NULL,
 		service_uid TEXT NOT NULL,

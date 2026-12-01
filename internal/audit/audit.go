@@ -46,7 +46,7 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
 		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts, checkSnapshots,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -254,4 +254,57 @@ func checkReceipts(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 		findings = append(findings, Finding{Code: "DUPLICATE_RECEIPT", Severity: SeverityWarning, Object: fmt.Sprintf("%s/%d", source, sequence), Detail: fmt.Sprintf("sequence has %d receipts", count)})
 	}
 	return findings, rows.Err()
+}
+
+// checkSnapshots enforces the bootstrap invariant: a staged snapshot row must
+// never be applied (so never advance the watermark or affect an import) unless
+// its snapshot is complete, and a snapshot marked complete must actually hold
+// every record it declared.
+func checkSnapshots(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	var findings []Finding
+	applied, err := tx.QueryContext(ctx, `SELECT i.source_cluster,i.snapshot_id,i.sequence FROM inbox i
+		LEFT JOIN inbox_snapshots s ON s.source_cluster=i.source_cluster AND s.snapshot_id=i.snapshot_id
+		WHERE i.snapshot_id<>'' AND i.status='applied' AND (s.status IS NULL OR s.status<>'complete')`)
+	if err != nil {
+		return nil, fmt.Errorf("audit snapshot applies: %w", err)
+	}
+	for applied.Next() {
+		var source, snapshot string
+		var sequence int64
+		if err := applied.Scan(&source, &snapshot, &sequence); err != nil {
+			applied.Close()
+			return nil, err
+		}
+		findings = append(findings, Finding{Code: "SNAPSHOT_APPLIED_PARTIAL", Severity: SeverityError,
+			Object: fmt.Sprintf("%s/%s/%d", source, snapshot, sequence), Detail: "snapshot row applied before the snapshot completed"})
+	}
+	if err := applied.Close(); err != nil {
+		return nil, err
+	}
+	if err := applied.Err(); err != nil {
+		return nil, err
+	}
+	complete, err := tx.QueryContext(ctx, `SELECT s.source_cluster,s.snapshot_id,s.record_count,
+		(SELECT COUNT(*) FROM inbox i WHERE i.source_cluster=s.source_cluster AND i.snapshot_id=s.snapshot_id
+		 AND i.sequence BETWEEN s.first_sequence AND s.last_sequence)
+		FROM inbox_snapshots s WHERE s.status='complete'`)
+	if err != nil {
+		return nil, fmt.Errorf("audit complete snapshots: %w", err)
+	}
+	for complete.Next() {
+		var source, snapshot string
+		var declared, have int
+		if err := complete.Scan(&source, &snapshot, &declared, &have); err != nil {
+			complete.Close()
+			return nil, err
+		}
+		if have != declared {
+			findings = append(findings, Finding{Code: "SNAPSHOT_COMPLETE_SHORT", Severity: SeverityError,
+				Object: source + "/" + snapshot, Detail: fmt.Sprintf("declared %d records but holds %d", declared, have)})
+		}
+	}
+	if err := complete.Close(); err != nil {
+		return nil, err
+	}
+	return findings, complete.Err()
 }

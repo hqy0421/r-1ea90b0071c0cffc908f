@@ -18,11 +18,12 @@ const (
 )
 
 var (
-	ErrNotFound        = errors.New("not found")
-	ErrStaleGeneration = errors.New("stale generation")
-	ErrSequenceGap     = errors.New("sequence gap")
-	ErrDigestMismatch  = errors.New("digest mismatch")
-	ErrClosed          = errors.New("store closed")
+	ErrNotFound           = errors.New("not found")
+	ErrStaleGeneration    = errors.New("stale generation")
+	ErrSequenceGap        = errors.New("sequence gap")
+	ErrDigestMismatch     = errors.New("digest mismatch")
+	ErrSnapshotIncomplete = errors.New("snapshot incomplete")
+	ErrClosed             = errors.New("store closed")
 )
 
 type Cluster struct {
@@ -258,19 +259,32 @@ func (r ExportRecord) CalculateDigest() (string, error) {
 }
 
 type Envelope struct {
-	PeerID   string       `json:"peer_id"`
-	Sequence int64        `json:"sequence"`
-	Record   ExportRecord `json:"record"`
-	QueuedAt time.Time    `json:"queued_at"`
+	PeerID   string `json:"peer_id"`
+	Sequence int64  `json:"sequence"`
+	// SnapshotID marks a bootstrap snapshot envelope. The whole snapshot
+	// occupies the contiguous sequence range [SnapshotFirst, SnapshotLast]
+	// and is staged on the consumer until every record is present, so it can
+	// never become an active result while partial.
+	SnapshotID    string       `json:"snapshot_id,omitempty"`
+	SnapshotFirst int64        `json:"snapshot_first,omitempty"`
+	SnapshotLast  int64        `json:"snapshot_last,omitempty"`
+	SnapshotCount int          `json:"snapshot_count,omitempty"`
+	Record        ExportRecord `json:"record"`
+	QueuedAt      time.Time    `json:"queued_at"`
 }
 
 type ReceiveResult struct {
-	SourceCluster string `json:"source_cluster"`
-	Accepted      int    `json:"accepted"`
-	Duplicate     int    `json:"duplicate"`
-	AckSequence   int64  `json:"ack_sequence"`
-	BlockedAt     int64  `json:"blocked_at,omitempty"`
-	Error         string `json:"error,omitempty"`
+	SourceCluster    string `json:"source_cluster"`
+	Accepted         int    `json:"accepted"`
+	Duplicate        int    `json:"duplicate"`
+	AckSequence      int64  `json:"ack_sequence"`
+	BlockedAt        int64  `json:"blocked_at,omitempty"`
+	Error            string `json:"error,omitempty"`
+	SnapshotPending  bool   `json:"snapshot_pending"`
+	SnapshotComplete bool   `json:"snapshot_complete"`
+	SnapshotID       string `json:"snapshot_id,omitempty"`
+	SnapshotRecords  int    `json:"snapshot_records"`
+	SnapshotNext     int64  `json:"snapshot_next_sequence,omitempty"`
 }
 
 type SourceExport struct {

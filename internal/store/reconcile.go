@@ -22,9 +22,9 @@ func (s *Store) ApplyInbox(ctx context.Context, sourceCluster string, sequence i
 		return Decision{}, nil, fmt.Errorf("begin apply transaction: %w", err)
 	}
 	defer tx.Rollback()
-	var recordJSON, status string
-	err = tx.QueryRowContext(ctx, `SELECT record_json,status FROM inbox WHERE source_cluster=? AND sequence=?`, sourceCluster, sequence).
-		Scan(&recordJSON, &status)
+	var recordJSON, status, snapshotID string
+	err = tx.QueryRowContext(ctx, `SELECT record_json,status,snapshot_id FROM inbox WHERE source_cluster=? AND sequence=?`, sourceCluster, sequence).
+		Scan(&recordJSON, &status, &snapshotID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Decision{}, nil, ErrNotFound
 	}
@@ -41,6 +41,35 @@ func (s *Store) ApplyInbox(ctx context.Context, sourceCluster string, sequence i
 	}
 	if status != "received" {
 		return Decision{}, nil, fmt.Errorf("inbox row is %s", status)
+	}
+	// Rows apply strictly in sequence order. A later update therefore cannot
+	// overtake a still-unapplied snapshot row, and a snapshot cannot be
+	// skipped in favour of a post-snapshot change to the same service.
+	var ack int64
+	if err := tx.QueryRowContext(ctx, `SELECT inbound_ack FROM peer_sequences WHERE peer_id=?`, sourceCluster).Scan(&ack); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Decision{}, nil, fmt.Errorf("%w: source %s has no watermark", ErrSnapshotIncomplete, sourceCluster)
+		}
+		return Decision{}, nil, fmt.Errorf("read inbound watermark: %w", err)
+	}
+	if sequence != ack+1 {
+		return Decision{}, nil, fmt.Errorf("%w: expected sequence %d before %d", ErrSequenceGap, ack+1, sequence)
+	}
+	// A bootstrap snapshot row must not become active until every record of
+	// that snapshot has been durably received. Rejecting the apply keeps the
+	// inbound acknowledgement frozen at the sequence before the snapshot.
+	if snapshotID != "" {
+		var snapStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM inbox_snapshots WHERE source_cluster=? AND snapshot_id=?`,
+			sourceCluster, snapshotID).Scan(&snapStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Decision{}, nil, fmt.Errorf("%w: snapshot %s is not fully received", ErrSnapshotIncomplete, snapshotID)
+			}
+			return Decision{}, nil, fmt.Errorf("read snapshot status: %w", err)
+		}
+		if snapStatus != "complete" {
+			return Decision{}, nil, fmt.Errorf("%w: snapshot %s is not fully received", ErrSnapshotIncomplete, snapshotID)
+		}
 	}
 	var record ExportRecord
 	if err := unmarshalJSON(recordJSON, &record); err != nil {

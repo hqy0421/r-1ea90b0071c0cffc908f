@@ -73,6 +73,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/services/{uid}/endpoints", a.replaceEndpoints)
 	mux.HandleFunc("POST /v1/exports/{uid}", a.publish)
 	mux.HandleFunc("DELETE /v1/exports/{uid}", a.withdraw)
+	mux.HandleFunc("POST /v1/bootstrap/{peer}", a.bootstrap)
 	mux.HandleFunc("GET /v1/outbox/{peer}", a.outbox)
 	mux.HandleFunc("POST /v1/exchange/receive", a.receive)
 	mux.HandleFunc("POST /v1/exchange/sync/{peer}", a.sync)
@@ -212,6 +213,21 @@ func (a *App) outbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) bootstrap(w http.ResponseWriter, r *http.Request) {
+	var request exporter.BootstrapRequest
+	if err := decodeJSON(r, &request); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, err)
+		return
+	}
+	request.PeerID = r.PathValue("peer")
+	envelope, count, completed, err := a.Exporter.Bootstrap(r.Context(), request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"envelope": envelope, "record_count": count,
+		"snapshot_id": envelope.SnapshotID, "snapshot_complete_on_producer": completed})
 }
 func (a *App) receive(w http.ResponseWriter, r *http.Request) {
 	var batch exchange.Batch

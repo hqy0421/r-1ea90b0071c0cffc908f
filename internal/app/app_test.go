@@ -125,3 +125,58 @@ func requestJSON(t *testing.T, handler http.Handler, method, path string, value 
 	}
 	return recorder.Body.Bytes()
 }
+
+func TestBootstrapDeliversPreExistingServicesToNewConsumer(t *testing.T) {
+	ctx := context.Background()
+	producerStore := openStore(t, "producer")
+	eastStore := openStore(t, "east")
+	lateStore := openStore(t, "late")
+	producer := app.New(app.Config{Store: producerStore})
+	east := app.New(app.Config{Store: eastStore})
+	late := app.New(app.Config{Store: lateStore})
+	eastServer := httptest.NewServer(east.Handler())
+	defer eastServer.Close()
+	lateServer := httptest.NewServer(late.Handler())
+	defer lateServer.Close()
+
+	// Services are exported and synchronised to an existing consumer first.
+	putJSON(t, producer.Handler(), "/v1/peers/east", map[string]any{"base_url": eastServer.URL}, http.StatusOK)
+	postJSON(t, producer.Handler(), "/v1/services", map[string]any{"uid": "dormant-uid", "namespace": "default", "name": "dormant", "generation": 1,
+		"ports":     []map[string]any{{"name": "http", "protocol": "http", "port": 80, "target_port": 18081}},
+		"endpoints": []map[string]any{{"uid": "dormant-1", "host": "127.0.0.1", "instance_generation": 1}}}, http.StatusCreated)
+	postJSON(t, producer.Handler(), "/v1/exports/dormant-uid", map[string]any{"peers": []string{"east"}}, http.StatusCreated)
+	postJSON(t, producer.Handler(), "/v1/exchange/sync/east", map[string]any{}, http.StatusOK)
+	getJSON(t, east.Handler(), "/v1/imports/default/dormant", http.StatusOK)
+
+	// The late consumer is unknown to the producer; bootstrap registers it.
+	response := postJSON(t, producer.Handler(), "/v1/bootstrap/late",
+		map[string]any{"base_url": lateServer.URL}, http.StatusOK)
+	var manifest struct {
+		RecordCount int `json:"record_count"`
+	}
+	if err := json.Unmarshal(response, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.RecordCount != 1 {
+		t.Fatalf("bootstrap captured %d records, want 1", manifest.RecordCount)
+	}
+	postJSON(t, producer.Handler(), "/v1/exchange/sync/late", map[string]any{}, http.StatusOK)
+	getJSON(t, late.Handler(), "/v1/imports/default/dormant", http.StatusOK)
+
+	// Neither consumer's acknowledgement let the other skip its own records:
+	// both hold the import and the producer has nothing left pending.
+	pending, err := producerStore.PendingOutbox(ctx, "late", 100)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("late outbox not drained: %d err=%v", len(pending), err)
+	}
+	auditResponse := getJSON(t, late.Handler(), "/v1/audit", http.StatusOK)
+	var report struct {
+		Counts map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal(auditResponse, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Counts["error"] != 0 {
+		t.Fatalf("consumer audit found errors: %s", auditResponse)
+	}
+}

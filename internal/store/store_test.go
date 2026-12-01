@@ -166,7 +166,7 @@ func TestLegacyV1MigrationPreservesSourcesAndReceipts(t *testing.T) {
 	}
 	defer database.Close()
 	version, _ := database.SchemaVersion(ctx)
-	if version != 3 {
+	if version != 4 {
 		t.Fatalf("legacy schema did not reach current version: %d", version)
 	}
 	imported, err := database.Import(ctx, store.ServiceKey{Namespace: "default", Name: "catalog"})

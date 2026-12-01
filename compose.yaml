@@ -14,6 +14,11 @@ services:
     command: ["-cluster", "consumer-west", "-listen", ":8080", "-db", "/data/consumer-west.db"]
     ports: ["18100:8080"]
     volumes: ["consumer-west-data:/data"]
+  consumer-south:
+    build: .
+    command: ["-cluster", "consumer-south", "-listen", ":8080", "-db", "/data/consumer-south.db"]
+    ports: ["18110:8080"]
+    volumes: ["consumer-south-data:/data"]
   fixture-east:
     image: golang:1.23-bookworm
     working_dir: /src
@@ -30,3 +35,4 @@ volumes:
   producer-data:
   consumer-east-data:
   consumer-west-data:
+  consumer-south-data:

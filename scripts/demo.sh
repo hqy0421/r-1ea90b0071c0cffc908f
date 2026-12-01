@@ -4,6 +4,7 @@ set -euo pipefail
 producer=${PRODUCER_URL:-http://127.0.0.1:18080}
 east=${EAST_URL:-http://127.0.0.1:18090}
 west=${WEST_URL:-http://127.0.0.1:18100}
+south=${SOUTH_URL:-http://127.0.0.1:18110}
 
 json_put() { curl -fsS -X PUT -H 'Content-Type: application/json' --data "$3" "$1$2"; }
 json_post() { curl -fsS -X POST -H 'Content-Type: application/json' --data "$3" "$1$2"; }
@@ -18,6 +19,13 @@ curl -fsS "$east/v1/imports/default/catalog"
 curl -fsS "$west/v1/imports/default/catalog"
 json_post "$east" /v1/imports/default/catalog/probe '{}'
 json_post "$west" /v1/imports/default/catalog/probe '{}'
+
+# A consumer added after the export is seeded from a full snapshot, so it
+# receives the service that has not changed since it was first exported.
+json_post "$producer" /v1/bootstrap/consumer-south '{"base_url":"http://consumer-south:8080"}'
+json_post "$producer" /v1/exchange/sync/consumer-south '{}'
+curl -fsS "$south/v1/imports/default/catalog"
+
 curl -fsS "$producer/v1/state"
 curl -fsS "$east/v1/state"
 curl -fsS "$west/v1/state"

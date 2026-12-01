@@ -2,7 +2,7 @@ package reconcile
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"servicefederator/internal/store"
 )
@@ -18,6 +18,10 @@ type Result struct {
 	Receipts  []store.Receipt  `json:"receipts"`
 }
 
+// Run applies pending inbox rows in order. A row that cannot yet apply - a
+// partial snapshot, or a gap behind it - stops that source without failing the
+// run: the remaining rows and the confirmation watermark wait for the records
+// that complete the sequence.
 func (c *Controller) Run(ctx context.Context, limit int) (Result, error) {
 	pending, err := c.store.PendingInbox(ctx, limit)
 	if err != nil {
@@ -27,8 +31,12 @@ func (c *Controller) Run(ctx context.Context, limit int) (Result, error) {
 	for _, envelope := range pending {
 		decision, receipt, err := c.store.ApplyInbox(ctx, envelope.PeerID, envelope.Sequence)
 		if err != nil {
+			if errors.Is(err, store.ErrSnapshotIncomplete) || errors.Is(err, store.ErrSequenceGap) {
+				result.Blocked++
+				continue
+			}
 			result.Blocked++
-			return result, fmt.Errorf("apply %s sequence %d: %w", envelope.PeerID, envelope.Sequence, err)
+			return result, err
 		}
 		result.Applied++
 		result.Decisions = append(result.Decisions, decision)

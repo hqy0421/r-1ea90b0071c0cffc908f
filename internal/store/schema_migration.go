@@ -228,3 +228,88 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	}
 	return nil
 }
+
+// migrateV3ToV4 adds bootstrap snapshot support: a resumable send cursor on
+// each peer stream, the snapshot range recorded on outbox rows, and the
+// consumer-side snapshot manifest and staging tables.
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS peer_bootstraps (
+			peer_id TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
+			snapshot_id TEXT NOT NULL,
+			first_sequence INTEGER NOT NULL,
+			last_sequence INTEGER NOT NULL,
+			record_count INTEGER NOT NULL,
+			created_at TEXT NOT NULL,
+			completed_at TEXT,
+			CHECK(first_sequence > 0)
+		)`,
+		`CREATE TABLE IF NOT EXISTS inbox_snapshots (
+			source_cluster TEXT NOT NULL,
+			snapshot_id TEXT NOT NULL,
+			first_sequence INTEGER NOT NULL,
+			last_sequence INTEGER NOT NULL,
+			record_count INTEGER NOT NULL,
+			status TEXT NOT NULL,
+			received_at TEXT NOT NULL,
+			completed_at TEXT,
+			PRIMARY KEY(source_cluster, snapshot_id),
+			CHECK(first_sequence > 0),
+			CHECK(last_sequence >= first_sequence - 1),
+			CHECK(status IN ('pending','complete'))
+		)`,
+	}
+	// The legacy v1 upgrade builds the current schema up front, so these
+	// columns may already exist when the chain replays from v3.
+	if err := addColumnIfMissing(ctx, tx, "outbox", "snapshot_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, "inbox", "snapshot_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade v3 schema: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
+	}
+	return nil
+}
+
+func addColumnIfMissing(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, kind string
+		var notNull, pk int
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &pk); err != nil {
+			return fmt.Errorf("scan %s columns: %w", table, err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s columns: %w", table, err)
+	}
+	rows.Close()
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
+		return fmt.Errorf("add %s.%s: %w", table, column, err)
+	}
+	return nil
+}
